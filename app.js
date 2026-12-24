@@ -3,6 +3,7 @@
 // of time, and the Web Audio clock decides exactly when they sound.
 
 const STEPS = 16; // one bar of 16th notes
+const ACCENT_VELOCITY = 1.5; // louder hit for accented steps
 
 // ---------------------------------------------------------------------------
 // Audio
@@ -13,8 +14,21 @@ let master = null;
 let noiseBuffer = null;
 const trackGains = {};
 const volumes = {};
+const knobValues = {}; // per-track knob positions, "voiceId:key" -> 0..100
+
+// 0..1 value of a per-voice knob (falls back to the midpoint).
+const paramValue = (id, key) => (knobValues[`${id}:${key}`] ?? 50) / 100;
+
+// Map a knob to an arbitrary range. Ranges are chosen so the midpoint
+// reproduces the voice's original fixed value.
+const mapParam = (id, key, min, max) => min + paramValue(id, key) * (max - min);
 
 const volumeOf = (id) => volumes[id] ?? 0.8;
+
+// Master effect knob positions (0..100), applied to the master chain.
+const masterFx = { comp: 30, dist: 0 };
+let compressor = null;
+let distortion = null;
 
 function ensureContext() {
   if (ctx) {
@@ -26,15 +40,37 @@ function ensureContext() {
   master = ctx.createGain();
   master.gain.value = 0.9;
 
-  // Soft limiter so stacked hits don't clip.
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -10;
-  limiter.knee.value = 10;
-  limiter.ratio.value = 6;
-  master.connect(limiter).connect(ctx.destination);
+  // Master chain: distortion into a compressor (which also limits peaks).
+  distortion = ctx.createWaveShaper();
+  distortion.oversample = '4x';
+  compressor = ctx.createDynamicsCompressor();
+  compressor.knee.value = 10;
+  master.connect(distortion).connect(compressor).connect(ctx.destination);
+  applyMasterFx();
 
   noiseBuffer = makeNoiseBuffer(ctx);
   VOICES.forEach((voice) => getTrackGain(voice.id));
+}
+
+// Soft-clip curve: 0 is transparent, higher values drive it harder.
+function distortionCurve(amount) {
+  const drive = amount * 8;
+  const samples = 1024;
+  const curve = new Float32Array(samples);
+  const norm = Math.tanh(drive);
+  for (let i = 0; i < samples; i++) {
+    const x = (i / (samples - 1)) * 2 - 1;
+    curve[i] = drive < 0.01 ? x : Math.tanh(drive * x) / norm;
+  }
+  return curve;
+}
+
+function applyMasterFx() {
+  if (!ctx) return;
+  const comp = masterFx.comp / 100;
+  compressor.threshold.value = -comp * 50;
+  compressor.ratio.value = 1 + comp * 12;
+  distortion.curve = distortionCurve(masterFx.dist / 100);
 }
 
 function getTrackGain(id) {
@@ -47,6 +83,19 @@ function getTrackGain(id) {
   return trackGains[id];
 }
 
+// Play a voice at a velocity: accents go through a boost gain.
+function playVoice(voice, velocity, time) {
+  const out = getTrackGain(voice.id);
+  if (velocity === 1) {
+    voice.sound(time, out);
+    return;
+  }
+  const boost = ctx.createGain();
+  boost.gain.value = velocity;
+  boost.connect(out);
+  voice.sound(time, boost);
+}
+
 function makeNoiseBuffer(context) {
   const buffer = context.createBuffer(1, context.sampleRate * 2, context.sampleRate);
   const data = buffer.getChannelData(0);
@@ -57,86 +106,127 @@ function makeNoiseBuffer(context) {
 // -- synthesized voices ------------------------------------------------------
 
 function playKick(time, out) {
+  const attack = paramValue('kick', 'attack');
+  const startHz = mapParam('kick', 'tune', 80, 240);
+  const endHz = mapParam('kick', 'tune', 25, 65);
+  const decayTime = mapParam('kick', 'decay', 0.05, 0.75);
+
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = 'sine';
-  osc.frequency.setValueAtTime(160, time);
-  osc.frequency.exponentialRampToValueAtTime(45, time + 0.12);
+  // Tune shifts the whole pitch sweep.
+  osc.frequency.setValueAtTime(startHz, time);
+  osc.frequency.exponentialRampToValueAtTime(endHz, time + 0.12);
+
   gain.gain.setValueAtTime(1, time);
-  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.4);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + decayTime);
+
   osc.connect(gain).connect(out);
   osc.start(time);
-  osc.stop(time + 0.45);
+  osc.stop(time + decayTime + 0.05);
+
+  // Attack: a short noise transient, louder and snappier as the knob rises.
+  const clickLevel = attack * 0.5;
+  if (clickLevel > 0.005) {
+    const clickLength = mapParam('kick', 'attack', 0.006, 0.03);
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuffer;
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 1500;
+    const clickGain = ctx.createGain();
+    clickGain.gain.setValueAtTime(clickLevel, time);
+    clickGain.gain.exponentialRampToValueAtTime(0.001, time + clickLength);
+    noise.connect(hp).connect(clickGain).connect(out);
+    noise.start(time);
+    noise.stop(time + clickLength + 0.01);
+  }
 }
 
 function playSnare(time, out) {
+  const hpHz = mapParam('snare', 'tune', 600, 2200);
+  const noiseDecay = mapParam('snare', 'decay', 0.06, 0.3);
+  const snapHz = mapParam('snare', 'tune', 140, 240);
+  const snapDecay = mapParam('snare', 'decay', 0.04, 0.2);
+
   // Noise body
   const noise = ctx.createBufferSource();
   noise.buffer = noiseBuffer;
   const hp = ctx.createBiquadFilter();
   hp.type = 'highpass';
-  hp.frequency.value = 1400;
+  hp.frequency.value = hpHz;
   const noiseGain = ctx.createGain();
   noiseGain.gain.setValueAtTime(0.7, time);
-  noiseGain.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+  noiseGain.gain.exponentialRampToValueAtTime(0.001, time + noiseDecay);
   noise.connect(hp).connect(noiseGain).connect(out);
   noise.start(time);
-  noise.stop(time + 0.2);
+  noise.stop(time + noiseDecay + 0.02);
 
   // Tonal snap
   const osc = ctx.createOscillator();
   const oscGain = ctx.createGain();
   osc.type = 'triangle';
-  osc.frequency.setValueAtTime(190, time);
-  osc.frequency.exponentialRampToValueAtTime(120, time + 0.08);
+  osc.frequency.setValueAtTime(snapHz, time);
+  osc.frequency.exponentialRampToValueAtTime(snapHz * 0.63, time + 0.08);
   oscGain.gain.setValueAtTime(0.5, time);
-  oscGain.gain.exponentialRampToValueAtTime(0.001, time + 0.12);
+  oscGain.gain.exponentialRampToValueAtTime(0.001, time + snapDecay);
   osc.connect(oscGain).connect(out);
   osc.start(time);
-  osc.stop(time + 0.15);
+  osc.stop(time + snapDecay + 0.03);
 }
 
 function playToms(time, out) {
+  const startHz = mapParam('toms', 'tune', 60, 240);
+  const decay = mapParam('toms', 'decay', 0.14, 0.5);
+
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = 'sine';
-  osc.frequency.setValueAtTime(150, time);
-  osc.frequency.exponentialRampToValueAtTime(75, time + 0.22);
+  osc.frequency.setValueAtTime(startHz, time);
+  osc.frequency.exponentialRampToValueAtTime(startHz * 0.5, time + Math.min(0.22, decay * 0.7));
   gain.gain.setValueAtTime(0.9, time);
-  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.32);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + decay);
   osc.connect(gain).connect(out);
   osc.start(time);
-  osc.stop(time + 0.35);
+  osc.stop(time + decay + 0.03);
 }
 
 function playRimshot(time, out) {
+  const oscHz = mapParam('rimshot', 'tune', 400, 1240);
+  const bandHz = mapParam('rimshot', 'tune', 2000, 4000);
+  const oscDecay = mapParam('rimshot', 'decay', 0.01, 0.05);
+  const noiseDecay = mapParam('rimshot', 'decay', 0.02, 0.08);
+
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = 'triangle';
-  osc.frequency.setValueAtTime(820, time);
+  osc.frequency.setValueAtTime(oscHz, time);
   gain.gain.setValueAtTime(0.7, time);
-  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.03);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + oscDecay);
   osc.connect(gain).connect(out);
   osc.start(time);
-  osc.stop(time + 0.04);
+  osc.stop(time + oscDecay + 0.01);
 
   const noise = ctx.createBufferSource();
   noise.buffer = noiseBuffer;
   const band = ctx.createBiquadFilter();
   band.type = 'bandpass';
-  band.frequency.value = 3000;
+  band.frequency.value = bandHz;
   const noiseGain = ctx.createGain();
   noiseGain.gain.setValueAtTime(0.45, time);
-  noiseGain.gain.exponentialRampToValueAtTime(0.001, time + 0.05);
+  noiseGain.gain.exponentialRampToValueAtTime(0.001, time + noiseDecay);
   noise.connect(band).connect(noiseGain).connect(out);
   noise.start(time);
-  noise.stop(time + 0.06);
+  noise.stop(time + noiseDecay + 0.01);
 }
 
 function playClap(time, out) {
+  const bandHz = mapParam('clap', 'tune', 700, 1500);
+  const tail = mapParam('clap', 'decay', 0.02, 0.3);
+
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
-  bp.frequency.value = 1100;
+  bp.frequency.value = bandHz;
   bp.Q.value = 1.4;
   bp.connect(out);
 
@@ -145,7 +235,7 @@ function playClap(time, out) {
     const noise = ctx.createBufferSource();
     noise.buffer = noiseBuffer;
     const gain = ctx.createGain();
-    const decay = i === 2 ? 0.16 : 0.012;
+    const decay = i === 2 ? tail : 0.012;
     gain.gain.setValueAtTime(0.6, time + offset);
     gain.gain.exponentialRampToValueAtTime(0.001, time + offset + decay);
     noise.connect(gain).connect(bp);
@@ -171,51 +261,74 @@ function playNoise(time, out, { frequency, gain, decay, loop = false }) {
 }
 
 function playCrash(time, out) {
-  playNoise(time, out, { frequency: 4500, gain: 0.5, decay: 1.2, loop: true });
+  playNoise(time, out, {
+    frequency: mapParam('crash', 'tune', 2000, 7000),
+    gain: 0.5,
+    decay: mapParam('crash', 'decay', 0.4, 2.0),
+    loop: true,
+  });
 }
 
 function playRide(time, out) {
-  playNoise(time, out, { frequency: 6500, gain: 0.22, decay: 0.6, loop: true });
+  const decay = mapParam('ride', 'decay', 0.3, 0.9);
+  playNoise(time, out, {
+    frequency: mapParam('ride', 'tune', 4500, 8500),
+    gain: 0.22,
+    decay,
+    loop: true,
+  });
 
   // Bell ping on top of the wash.
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = 'square';
-  osc.frequency.value = 2100;
+  osc.frequency.value = mapParam('ride', 'tune', 1600, 2600);
   gain.gain.setValueAtTime(0.08, time);
-  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.22);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + decay * 0.4);
   osc.connect(gain).connect(out);
   osc.start(time);
-  osc.stop(time + 0.25);
+  osc.stop(time + decay * 0.4 + 0.03);
 }
 
 function playCowbell(time, out) {
+  const tune = paramValue('cowbell', 'tune');
+  const decay = mapParam('cowbell', 'decay', 0.08, 0.28);
+
   const band = ctx.createBiquadFilter();
   band.type = 'bandpass';
-  band.frequency.value = 800;
+  band.frequency.value = 600 + tune * 400;
   band.Q.value = 1.5;
   band.connect(out);
 
   // The classic two-square-wave clank.
-  [540, 800].forEach((frequency) => {
+  [540, 800].forEach((base) => {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'square';
-    osc.frequency.value = frequency;
+    osc.frequency.value = base * (0.75 + tune * 0.5);
     gain.gain.setValueAtTime(0.3, time);
-    gain.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + decay);
     osc.connect(gain).connect(band);
     osc.start(time);
-    osc.stop(time + 0.22);
+    osc.stop(time + decay + 0.04);
   });
 }
 
 function playHatOpen(time, out) {
-  playNoise(time, out, { frequency: 6000, gain: 0.3, decay: 0.35, loop: true });
+  playNoise(time, out, {
+    frequency: mapParam('hat-open', 'tune', 3000, 9000),
+    gain: 0.3,
+    decay: mapParam('hat-open', 'decay', 0.15, 0.55),
+    loop: true,
+  });
 }
 
 function playHatClosed(time, out) {
-  playNoise(time, out, { frequency: 7000, gain: 0.35, decay: 0.06 });
+  playNoise(time, out, {
+    frequency: mapParam('hat-closed', 'tune', 4000, 10000),
+    gain: 0.35,
+    decay: mapParam('hat-closed', 'decay', 0.02, 0.1),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -244,16 +357,17 @@ const activeVoices = new Set(DEFAULT_VOICES);
 // Display order of the active tracks; the user can drag tracks to change it.
 let trackOrder = VOICES.filter((v) => activeVoices.has(v.id)).map((v) => v.id);
 
+// Step states: 0 = off, 1 = on, 2 = accent.
 const pattern = {};
 function getPattern(id) {
-  if (!pattern[id]) pattern[id] = Array(STEPS).fill(false);
+  if (!pattern[id]) pattern[id] = Array(STEPS).fill(0);
   return pattern[id];
 }
 
 // A starter groove so it plays something right away.
-[0, 4, 8, 12].forEach((s) => (getPattern('kick')[s] = true));
-[4, 12].forEach((s) => (getPattern('snare')[s] = true));
-for (let s = 0; s < STEPS; s += 2) getPattern('hat-closed')[s] = true;
+[0, 4, 8, 12].forEach((s) => (getPattern('kick')[s] = 1));
+[4, 12].forEach((s) => (getPattern('snare')[s] = 1));
+for (let s = 0; s < STEPS; s += 2) getPattern('hat-closed')[s] = 1;
 
 const muted = new Set();
 const soloed = new Set();
@@ -284,9 +398,9 @@ function isAudible(id) {
 function scheduleStep(step, time) {
   VOICES.forEach((voice) => {
     if (!activeVoices.has(voice.id)) return;
-    if (getPattern(voice.id)[step] && isAudible(voice.id)) {
-      voice.sound(time, getTrackGain(voice.id));
-    }
+    if (!isAudible(voice.id)) return;
+    const state = getPattern(voice.id)[step];
+    if (state > 0) playVoice(voice, state === 2 ? ACCENT_VELOCITY : 1, time);
   });
 }
 
@@ -306,8 +420,8 @@ function play() {
   scheduled.length = 0;
   nextNoteTime = ctx.currentTime + 0.05;
   timerId = setInterval(scheduler, LOOKAHEAD_MS);
-  playBtn.textContent = 'Stop';
   playBtn.classList.add('playing');
+  playBtn.setAttribute('aria-label', 'Stop');
 }
 
 function stop() {
@@ -317,8 +431,8 @@ function stop() {
   scheduled.length = 0;
   playheadStep = -1;
   renderPlayhead();
-  playBtn.textContent = 'Play';
   playBtn.classList.remove('playing');
+  playBtn.setAttribute('aria-label', 'Play');
 }
 
 function togglePlay() {
@@ -337,6 +451,131 @@ const voicesBtn = document.getElementById('voices-btn');
 const voicesPanel = document.getElementById('voices-panel');
 const voicesGrid = document.getElementById('voices-grid');
 const trackRows = {};
+
+// A rotary knob: drag up/down, arrow keys, Home/End, double-click to reset.
+function createKnob({ label, ariaLabel, value = 50, min = 0, max = 100, onChange }) {
+  const knob = document.createElement('div');
+  knob.className = 'knob';
+
+  const dial = document.createElement('div');
+  dial.className = 'knob-dial';
+  dial.tabIndex = 0;
+  dial.setAttribute('role', 'slider');
+  dial.setAttribute('aria-label', ariaLabel);
+  dial.setAttribute('aria-valuemin', min);
+  dial.setAttribute('aria-valuemax', max);
+  dial.innerHTML = `
+    <svg class="knob-arc" viewBox="0 0 36 36" aria-hidden="true">
+      <circle class="arc-bg" cx="18" cy="18" r="15"></circle>
+      <circle class="arc-fg" cx="18" cy="18" r="15"></circle>
+    </svg>
+    <div class="knob-cap"><span class="knob-tick"></span></div>
+  `;
+
+  const arc = dial.querySelector('.arc-fg');
+  const cap = dial.querySelector('.knob-cap');
+  const ARC_LENGTH = 70.69; // 270° of a r=15 circle
+  const CIRCUMFERENCE = 94.25;
+  let current = value;
+
+  const render = () => {
+    const pct = (current - min) / (max - min);
+    arc.style.strokeDasharray = `${pct * ARC_LENGTH} ${CIRCUMFERENCE}`;
+    cap.style.transform = `rotate(${-135 + pct * 270}deg)`;
+    dial.setAttribute('aria-valuenow', Math.round(current));
+  };
+
+  const setValue = (v) => {
+    current = Math.min(max, Math.max(min, v));
+    render();
+    if (onChange) onChange(current);
+  };
+
+  dial.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    dial.focus();
+    const startY = e.clientY;
+    const startValue = current;
+
+    const move = (ev) => {
+      const delta = ((startY - ev.clientY) * (max - min)) / 150;
+      setValue(startValue + delta);
+    };
+    const end = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      dial.classList.remove('turning');
+    };
+
+    dial.classList.add('turning');
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+  });
+
+  dial.addEventListener('keydown', (e) => {
+    const step = (max - min) / 20;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      setValue(current + step);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setValue(current - step);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setValue(min);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setValue(max);
+    }
+  });
+
+  dial.addEventListener('dblclick', () => setValue(value));
+
+  const labelEl = document.createElement('span');
+  labelEl.className = 'knob-label';
+  labelEl.textContent = label;
+
+  render();
+  knob.append(dial, labelEl);
+  return knob;
+}
+
+// Master compression and distortion knobs in the transport bar.
+function buildMasterFx() {
+  const masterFxEl = document.getElementById('master-fx');
+  masterFxEl.append(
+    createKnob({
+      label: 'Comp',
+      ariaLabel: 'Master compression',
+      value: masterFx.comp,
+      onChange: (v) => {
+        masterFx.comp = v;
+        applyMasterFx();
+      },
+    }),
+    createKnob({
+      label: 'Dist',
+      ariaLabel: 'Master distortion',
+      value: masterFx.dist,
+      onChange: (v) => {
+        masterFx.dist = v;
+        applyMasterFx();
+      },
+    })
+  );
+}
+
+function renderStep(el, voice, index, state) {
+  el.classList.toggle('active', state === 1);
+  el.classList.toggle('accent', state === 2);
+  el.dataset.state = ['off', 'on', 'accent'][state];
+  el.setAttribute(
+    'aria-label',
+    `${voice.name} step ${index + 1}${state === 2 ? ' (accent)' : ''}`
+  );
+}
 
 function buildTrack(voice) {
   const row = document.createElement('div');
@@ -388,53 +627,115 @@ function buildTrack(voice) {
     const stepBtn = document.createElement('button');
     stepBtn.className = 'step' + (s % 4 === 0 ? ' beat' : '');
     stepBtn.dataset.step = s;
-    stepBtn.setAttribute('aria-label', `${voice.name} step ${s + 1}`);
-    stepBtn.classList.toggle('active', getPattern(voice.id)[s]);
-    stepBtn.addEventListener('click', () => {
+    renderStep(stepBtn, voice, s, getPattern(voice.id)[s]);
+
+    const setStep = (state) => {
       const p = getPattern(voice.id);
-      const on = (p[s] = !p[s]);
-      stepBtn.classList.toggle('active', on);
-      if (on) {
+      if (p[s] === state) return;
+      p[s] = state;
+      renderStep(stepBtn, voice, s, state);
+      if (state > 0) {
         // Preview the hit immediately.
         ensureContext();
-        voice.sound(ctx.currentTime, getTrackGain(voice.id));
+        playVoice(voice, state === 2 ? ACCENT_VELOCITY : 1, ctx.currentTime);
       }
+    };
+
+    // Press cycles off -> on -> accent and paints neighbours while dragging.
+    stepBtn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const state = (getPattern(voice.id)[s] + 1) % 3;
+      setStep(state);
+      startPaint(e, state);
     });
+
+    // Keyboard activation still arrives as a click (no pointer involved).
+    stepBtn.addEventListener('click', (e) => {
+      if (e.detail !== 0 || e.pointerType) return;
+      setStep((getPattern(voice.id)[s] + 1) % 3);
+    });
+
     stepsEl.append(stepBtn);
   }
 
-  const volume = document.createElement('input');
-  volume.type = 'range';
-  volume.className = 'volume';
-  volume.min = 0;
-  volume.max = 100;
-  volume.value = volumeOf(voice.id) * 100;
-  volume.setAttribute('aria-label', `${voice.name} volume`);
-  volume.addEventListener('input', () => {
-    const value = Number(volume.value) / 100;
-    volumes[voice.id] = value;
-    if (trackGains[voice.id]) trackGains[voice.id].gain.value = value;
+  const knobs = document.createElement('div');
+  knobs.className = 'knobs';
+  knobs.append(
+    createKnob({
+      label: 'Vol',
+      ariaLabel: `${voice.name} volume`,
+      value: volumeOf(voice.id) * 100,
+      onChange: (v) => {
+        volumes[voice.id] = v / 100;
+        if (trackGains[voice.id]) trackGains[voice.id].gain.value = v / 100;
+      },
+    })
+  );
+
+  // Every parameter knob is wired into its voice's synthesis.
+  const paramKeys = voice.id === 'kick' ? ['tune', 'attack', 'decay'] : ['tune', 'decay'];
+  paramKeys.forEach((key) => {
+    knobs.append(
+      createKnob({
+        label: key === 'attack' ? 'Atk' : key[0].toUpperCase() + key.slice(1),
+        ariaLabel: `${voice.name} ${key}`,
+        value: knobValues[`${voice.id}:${key}`] ?? 50,
+        onChange: (v) => (knobValues[`${voice.id}:${key}`] = v),
+      })
+    );
   });
 
-  row.append(head, stepsEl, volume);
+  row.append(head, stepsEl, knobs);
   tracksEl.append(row);
   trackRows[voice.id] = row;
 
   makeDraggable(row, head);
 }
 
+// Paint steps while dragging across the grid (across tracks too).
+let paintPointer = null;
+function startPaint(e, paintState) {
+  if (paintPointer !== null) return;
+  paintPointer = e.pointerId;
+
+  const paint = (ev) => {
+    if (ev.pointerId !== paintPointer) return;
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    const target = el && el.closest('.step');
+    if (!target) return;
+    const row = target.closest('.track');
+    if (!row) return;
+
+    const p = getPattern(row.dataset.voice);
+    const index = Number(target.dataset.step);
+    if (p[index] === paintState) return;
+    p[index] = paintState;
+    target.classList.toggle('active', paintState === 1);
+    target.classList.toggle('accent', paintState === 2);
+  };
+
+  const end = () => {
+    paintPointer = null;
+    window.removeEventListener('pointermove', paint);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+  };
+
+  window.addEventListener('pointermove', paint);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
+
 // Reorder tracks by dragging their header (works with mouse, pen and touch).
+// Listeners live on window: the row moves in the DOM while dragging, which
+// drops pointer capture, so it can't keep receiving the events itself.
 function makeDraggable(row, head) {
   head.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button, input')) return;
     if (e.button !== 0) return;
     e.preventDefault();
     row.classList.add('dragging');
-    try {
-      head.setPointerCapture(e.pointerId);
-    } catch {
-      // Synthetic events have no real pointer to capture; dragging still works.
-    }
+    document.body.classList.add('dragging-track');
 
     const move = (ev) => {
       const others = [...tracksEl.querySelectorAll('.track')].filter((r) => r !== row);
@@ -456,15 +757,16 @@ function makeDraggable(row, head) {
 
     const end = () => {
       row.classList.remove('dragging');
-      head.removeEventListener('pointermove', move);
-      head.removeEventListener('pointerup', end);
-      head.removeEventListener('pointercancel', end);
+      document.body.classList.remove('dragging-track');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
       trackOrder = [...tracksEl.querySelectorAll('.track')].map((r) => r.dataset.voice);
     };
 
-    head.addEventListener('pointermove', move);
-    head.addEventListener('pointerup', end);
-    head.addEventListener('pointercancel', end);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
   });
 }
 
@@ -566,5 +868,6 @@ document.addEventListener('keydown', (e) => {
 });
 
 buildVoicesMenu();
+buildMasterFx();
 renderTracks();
 requestAnimationFrame(draw);

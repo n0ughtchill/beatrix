@@ -10,7 +10,11 @@
   <div class="app">
     <header class="transport">
       <h1>Beatrix</h1>
-      <button id="play" class="play-btn">Play</button>
+      <button id="play" class="play-btn" aria-label="Play">
+        <svg class="icon icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <svg class="icon icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+      </button>
+      <div id="master-fx" class="master-fx"></div>
       <label class="tempo">
         <span>Tempo</span>
         <input id="bpm" type="range" min="60" max="200" value="120" />
