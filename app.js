@@ -450,6 +450,7 @@ const bpmValue = document.getElementById('bpm-value');
 const voicesBtn = document.getElementById('voices-btn');
 const voicesPanel = document.getElementById('voices-panel');
 const voicesGrid = document.getElementById('voices-grid');
+const diceBtn = document.getElementById('dice');
 const trackRows = {};
 
 // A rotary knob: drag up/down, arrow keys, Home/End, double-click to reset.
@@ -770,6 +771,23 @@ function makeDraggable(row, head) {
   });
 }
 
+// Roll a fresh beat: mostly off, some hits, the odd accent.
+function randomizeBeat() {
+  activeVoices.forEach((id) => {
+    const p = getPattern(id);
+    for (let s = 0; s < STEPS; s++) {
+      const roll = Math.random();
+      p[s] = roll < 0.08 ? 2 : roll < 0.38 ? 1 : 0;
+    }
+  });
+
+  tracksEl.querySelectorAll('.track').forEach((row) => {
+    const voice = voiceById[row.dataset.voice];
+    const p = getPattern(voice.id);
+    row.querySelectorAll('.step').forEach((el, i) => renderStep(el, voice, i, p[i]));
+  });
+}
+
 function renderTracks() {
   tracksEl.innerHTML = '';
   Object.keys(trackRows).forEach((id) => delete trackRows[id]);
@@ -843,6 +861,7 @@ function draw() {
 // ---------------------------------------------------------------------------
 
 playBtn.addEventListener('click', togglePlay);
+diceBtn.addEventListener('click', randomizeBeat);
 
 bpmInput.addEventListener('input', () => {
   bpm = Number(bpmInput.value);

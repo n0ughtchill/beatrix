@@ -4,11 +4,20 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Beatrix — Drum Machine</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
   <div class="app">
-    <svg class="decor" viewBox="0 0 880 660" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+    <!-- Both class names plus inline layering keep the decor behind the controls
+         even if a browser serves a stale cached stylesheet. -->
+    <svg
+      class="decor spray"
+      style="position: absolute; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none"
+      viewBox="0 0 880 660"
+      preserveAspectRatio="xMidYMid slice"
+      aria-hidden="true"
+      focusable="false"
+    >
       <defs>
         <filter id="spray-edge" x="-20%" y="-20%" width="140%" height="140%">
           <feTurbulence type="fractalNoise" baseFrequency="0.25" numOctaves="3" seed="4" result="noise" />
@@ -96,7 +105,19 @@
 
     <main id="tracks"></main>
 
-    <footer class="hint">Click steps &middot; Space to play / stop</footer>
+    <footer class="footer">
+      <span class="hint">Click steps &middot; Space to play / stop</span>
+      <button id="dice" class="dice-btn" aria-label="Randomize beat" title="Randomize beat">
+        <svg class="dice-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="currentColor" stroke-width="2" />
+          <circle cx="8" cy="8" r="1.6" fill="currentColor" />
+          <circle cx="16" cy="8" r="1.6" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+          <circle cx="8" cy="16" r="1.6" fill="currentColor" />
+          <circle cx="16" cy="16" r="1.6" fill="currentColor" />
+        </svg>
+      </button>
+    </footer>
   </div>
 
   <script src="app.js"></script>
