@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Beatrix — Drum Machine</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="transport">
+      <h1>Beatrix</h1>
+      <button id="play" class="play-btn">Play</button>
+      <label class="tempo">
+        <span>Tempo</span>
+        <input id="bpm" type="range" min="60" max="200" value="120" />
+        <output id="bpm-value">120</output>
+        <span>BPM</span>
+      </label>
+      <button
+        id="voices-btn"
+        class="voices-btn"
+        aria-expanded="false"
+        aria-controls="voices-panel"
+      >Voices</button>
+    </header>
+
+    <section id="voices-panel" class="voices-panel" hidden>
+      <div id="voices-grid" class="voices-grid"></div>
+    </section>
+
+    <main id="tracks"></main>
+
+    <footer class="hint">Click steps &middot; Space to play / stop</footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
