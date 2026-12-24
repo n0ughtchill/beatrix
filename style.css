@@ -45,8 +45,8 @@ body {
     0 30px 70px rgba(0, 0, 0, 0.6);
 }
 
-/* Spray-painted tag across the faceplate, behind every control. */
-.spray {
+/* Decor: wear and spray tag across the faceplate, behind every control. */
+.decor {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -54,7 +54,7 @@ body {
   pointer-events: none;
 }
 
-.app > :not(.spray) {
+.app > :not(.decor) {
   position: relative;
   z-index: 1;
 }
